@@ -1,8 +1,8 @@
 ## 📦 自用包AI最近自动更新
-- 更新时间：2026-12-10 11:51:42
+- 更新时间：2026-12-11 14:19:13
 - 更新文件数：9
 - 更新插件：
-  - openwrt-passwall2
-  - rtp2httpd
+  - luci-app-adblock-fast
+  - openwrt-passwall
 ---
 
