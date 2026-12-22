@@ -1,5 +1,5 @@
 import { clsx } from "clsx";
-import { CircleAlert, Play, X } from "lucide-react";
+import { CircleAlert, ExternalLink, Play, X } from "lucide-react";
 import {
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
@@ -14,6 +14,7 @@ import { createPortal } from "react-dom";
 import { usePlayerTouchGestures } from "../../hooks/use-player-touch-gestures";
 import { usePlayerTranslation } from "../../hooks/use-player-translation";
 import { useWallClockMinute } from "../../hooks/use-wall-clock-minute";
+import { getCodecErrorGuidance } from "../../lib/codec-error-guidance";
 import {
   getDocumentPictureInPicture,
   getDocumentPiPWindowOptions,
@@ -25,7 +26,7 @@ import {
 import { isEditableKeyboardTarget } from "../../lib/keyboard";
 import type { Locale } from "../../lib/locale";
 import { buildCatchupSegments } from "../../lib/m3u-parser";
-import { isVolumeControlSupported } from "../../lib/platform";
+import { getDesktopOS, isVolumeControlSupported } from "../../lib/platform";
 import { getMuted, getVolume, saveMuted, saveVolume } from "../../lib/player-storage";
 import { createProgramTimeline, programPositionToWallClock } from "../../lib/program-timeline";
 import {
@@ -99,9 +100,16 @@ interface PlaybackErrorDisplay {
   statusText?: string;
   requestUrl?: string;
   suggestion?: string;
+  suggestionLink?: { href: string; label: string };
 }
 
 const MAX_RETRIES = 3;
+/**
+ * Decode errors are usually transient (upstream packet loss) and get free
+ * retries, but only this many in a row without stable playback in between:
+ * a stream the browser can never decode must not reload forever.
+ */
+const MAX_FREE_DECODE_ERROR_RETRIES = 5;
 const INACTIVE_RENDER_STATE: PlayerRenderState = { active: false, deinterlacing: false };
 
 type SlotId = "a" | "b";
@@ -349,6 +357,7 @@ function VideoPlayerComponent({
   const hideControlsTimeoutRef = useRef<number>(0);
   const [retryCount, setRetryCount] = useState(0);
   const [retryBaseline, setRetryBaseline] = useState(0);
+  const [decodeErrorStreak, setDecodeErrorStreak] = useState(0);
   /** Synchronous flag: segments reload is error recovery, not a user/channel switch. */
   const isRetrySeekRef = useRef(false);
   const stablePlaybackTimeoutRef = useRef<number>(0);
@@ -713,7 +722,10 @@ function VideoPlayerComponent({
       if (playerError.detail === PlayerErrors.MEDIA_MSE_ERROR) {
         const video = slotVideoRef(slotId).current;
         if (playerError.info?.includes("HTMLMediaElement.error")) {
-          if (video?.error?.message?.includes("PIPELINE_ERROR_DECODE")) {
+          if (
+            video?.error?.message?.includes("PIPELINE_ERROR_DECODE") &&
+            decodeErrorStreak < MAX_FREE_DECODE_ERROR_RETRIES
+          ) {
             decodingErrorRetry = true;
           }
           if (video?.error?.message && !errorMessage.includes(video.error.message)) {
@@ -741,8 +753,14 @@ function VideoPlayerComponent({
     }
 
     if (isCodecUnsupported) {
-      errorMessage = t("codecError");
-      errorDisplay = { message: errorMessage, description: technicalErrorMessage };
+      const guidance = getCodecErrorGuidance(playerError.codec, getDesktopOS());
+      errorMessage = t(guidance.messageKey);
+      errorDisplay = {
+        message: errorMessage,
+        description: technicalErrorMessage,
+        suggestion: t(guidance.suggestionKey),
+        suggestionLink: guidance.link && { href: guidance.link.href, label: t(guidance.link.labelKey) },
+      };
     } else if (!isUpstreamRequestError) {
       errorDisplay = { message: errorMessage };
     }
@@ -754,6 +772,7 @@ function VideoPlayerComponent({
         console.log(`Retrying playback (attempt ${retryCount + 1 - retryBaseline}/${MAX_RETRIES})...`);
       } else {
         setRetryBaseline(retryBaseline + 1);
+        setDecodeErrorStreak(decodeErrorStreak + 1);
         console.log(`Retrying playback due to decoding error...`);
       }
       isRetrySeekRef.current = true;
@@ -813,6 +832,7 @@ function VideoPlayerComponent({
     } else {
       setRetryCount(0);
       setRetryBaseline(0);
+      setDecodeErrorStreak(0);
       isRetrySeekRef.current = false;
     }
   }
@@ -1226,6 +1246,7 @@ function VideoPlayerComponent({
         console.log(`Resetting accepted retry count after stable playback`);
         setRetryBaseline(retryCount);
       }
+      setDecodeErrorStreak(0);
     }, 30000);
   });
 
@@ -1976,6 +1997,17 @@ function VideoPlayerComponent({
               <div className="mt-3 rounded-lg border border-amber-200/15 bg-amber-100/8 px-3 py-2 text-xs leading-relaxed [@media(max-height:360px)]:mt-2 [@media(max-height:360px)]:py-1 md:text-sm">
                 <div className="font-medium text-amber-100">{t("suggestedAction")}</div>
                 <div className="mt-0.5 text-amber-50/70">{error.suggestion}</div>
+                {error.suggestionLink && (
+                  <a
+                    href={error.suggestionLink.href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="mt-1.5 inline-flex items-center gap-1 font-medium text-amber-100 underline decoration-amber-100/40 underline-offset-2 hover:decoration-amber-100"
+                  >
+                    {error.suggestionLink.label}
+                    <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  </a>
+                )}
               </div>
             )}
           </div>

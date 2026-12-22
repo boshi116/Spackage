@@ -20,6 +20,8 @@ const base: TranslationDict = {
   // Channel list
   searchChannels: "Search channels...",
   allChannels: "All",
+  expandGroups: "Show all groups",
+  collapseGroups: "Collapse groups",
   catchup: "Catchup",
   catchupSupported: "Catchup supported",
   mediaLinkCopied: "Media link copied",
@@ -67,6 +69,15 @@ const base: TranslationDict = {
   noCatchupSupport: "This channel does not support catchup playback",
   noRewindSupport: "This channel does not support rewind",
   codecError: "Unsupported video/audio codec. Your browser cannot decode this stream.",
+  codecSuggestion:
+    "Update your browser or try another browser or device. You can also watch this channel in an external player.",
+  hevcCodecError: "This device or browser cannot decode HEVC (H.265) video.",
+  hevcWindowsSuggestion:
+    "Install HEVC Video Extensions from the Microsoft Store, then fully quit and reopen your browser. If it still fails, update to the latest Edge or Chrome and make sure your graphics card and driver support HEVC hardware decoding.",
+  hevcMacSuggestion: "Use Safari, or the latest Chrome or Edge on macOS 11 or later.",
+  hevcSuggestion:
+    "Use the latest Chrome, Edge or Safari on a device with HEVC hardware decoding, or watch this channel in an external player that supports HEVC.",
+  hevcExtensionLink: "Get HEVC Video Extensions from the Microsoft Store",
   audioCodecError: "This browser does not support the audio codec. Video will continue without sound.",
   dismiss: "Dismiss",
   mseNotSupported: "Your browser does not support MSE (Media Source Extensions)",
@@ -162,6 +173,8 @@ const zhHans: TranslationDict = {
   // 频道列表
   searchChannels: "搜索频道...",
   allChannels: "全部",
+  expandGroups: "展开全部分组",
+  collapseGroups: "收起分组",
   catchup: "回看",
   catchupSupported: "支持回看",
   mediaLinkCopied: "已复制媒体直链",
@@ -209,6 +222,14 @@ const zhHans: TranslationDict = {
   noCatchupSupport: "此频道不支持回看功能",
   noRewindSupport: "此频道不支持时移功能",
   codecError: "不支持的视频/音频编码。您的浏览器无法解码此流。",
+  codecSuggestion: "请更新浏览器，或换用其他浏览器或设备；也可以改用外部播放器观看此频道。",
+  hevcCodecError: "此设备或浏览器不支持 HEVC (H.265) 视频解码。",
+  hevcWindowsSuggestion:
+    "请从 Microsoft Store 安装「HEVC 视频扩展」，然后完全退出并重新打开浏览器。如仍无法播放，请更新到最新版 Edge 或 Chrome，并确认显卡及驱动支持 HEVC 硬件解码。",
+  hevcMacSuggestion: "请使用 Safari，或在 macOS 11 及以上版本使用最新版 Chrome / Edge。",
+  hevcSuggestion:
+    "请在支持 HEVC 硬件解码的设备上使用最新版 Chrome、Edge 或 Safari，或改用支持 HEVC 的外部播放器观看此频道。",
+  hevcExtensionLink: "前往 Microsoft Store 获取 HEVC 视频扩展",
   audioCodecError: "浏览器不支持此音频编码，视频将继续无声播放。",
   dismiss: "关闭",
   mseNotSupported: "您的浏览器不支持 MSE (媒体源扩展)",
@@ -304,6 +325,8 @@ const zhHant: TranslationDict = {
   // 頻道列表
   searchChannels: "搜尋頻道...",
   allChannels: "全部",
+  expandGroups: "展開全部分組",
+  collapseGroups: "收起分組",
   catchup: "回看",
   catchupSupported: "支援回看",
   mediaLinkCopied: "已複製媒體直鏈",
@@ -351,6 +374,14 @@ const zhHant: TranslationDict = {
   noCatchupSupport: "此頻道不支援回看功能",
   noRewindSupport: "此頻道不支援時移功能",
   codecError: "不支援的視頻/音頻編碼。您的瀏覽器無法解碼此串流。",
+  codecSuggestion: "請更新瀏覽器，或改用其他瀏覽器或裝置；亦可以改用外部播放器觀看此頻道。",
+  hevcCodecError: "此裝置或瀏覽器不支援 HEVC (H.265) 視頻解碼。",
+  hevcWindowsSuggestion:
+    "請從 Microsoft Store 安裝「HEVC 視訊延伸模組」，然後完全結束並重新開啟瀏覽器。如仍無法播放，請更新至最新版 Edge 或 Chrome，並確認顯示卡及驅動程式支援 HEVC 硬件解碼。",
+  hevcMacSuggestion: "請使用 Safari，或在 macOS 11 或以上版本使用最新版 Chrome / Edge。",
+  hevcSuggestion:
+    "請在支援 HEVC 硬件解碼的裝置上使用最新版 Chrome、Edge 或 Safari，或改用支援 HEVC 的外部播放器觀看此頻道。",
+  hevcExtensionLink: "前往 Microsoft Store 取得 HEVC 視訊延伸模組",
   audioCodecError: "瀏覽器不支援此音頻編碼，視頻將繼續無聲播放。",
   dismiss: "關閉",
   mseNotSupported: "您的瀏覽器不支援 MSE (媒體來源擴展)",
