@@ -26,7 +26,7 @@ import {
 import { isEditableKeyboardTarget } from "../../lib/keyboard";
 import type { Locale } from "../../lib/locale";
 import { buildCatchupSegments } from "../../lib/m3u-parser";
-import { getDesktopOS, isVolumeControlSupported } from "../../lib/platform";
+import { getDesktopOS, isVolumeControlSupported, usesNativeVideoFullscreen } from "../../lib/platform";
 import { getMuted, getVolume, saveMuted, saveVolume } from "../../lib/player-storage";
 import { createProgramTimeline, programPositionToWallClock } from "../../lib/program-timeline";
 import {
@@ -462,16 +462,73 @@ function VideoPlayerComponent({
     }
   });
 
+  /** Rebuild the stream: at the live edge, or at the current position in catchup. */
+  const reloadPlayback = useEffectEvent(() => {
+    shouldAutoPlayRef.current = true;
+    if (playMode === "live") {
+      onSeek?.(new Date(), true);
+      // The live URL stays the same, so the parent does not emit new segments.
+      currentVideoTimeRef.current = 0;
+      wallClockCalibratedRef.current = false;
+      setLiveSessionAnchor(null);
+      handleLoadSegments(segments, true);
+      return;
+    }
+    const seekTime = mseToWallClock(currentVideoTimeRef.current, streamStartTime);
+    onSeek?.(seekTime, isNearLiveWallClock(seekTime, liveSessionAnchor, streamStartTime));
+  });
+
+  /** Play on behalf of the user: on-screen button, keyboard, or media center. */
+  const resumePlayback = useEffectEvent(() => {
+    const player = getActivePlayer();
+    if (!player) return;
+    userPausedRef.current = false;
+    shouldAutoPlayRef.current = true;
+    setNeedsUserInteraction(false);
+
+    // The system can close the media pipeline in background; play() cannot revive it.
+    if (getActiveVideo()?.error) {
+      reloadPlayback();
+      return;
+    }
+
+    const pending = pendingTransitionRef.current;
+    if (pending) playVideoWithAutoplayFallback(pending.slotId, pending);
+
+    player.play().catch((err: Error) => {
+      if (isInterruptedPlayError(err)) return;
+      // In background there is nobody to answer the prompt; returning to the page resumes.
+      if (err.name === "NotAllowedError" && document.visibilityState === "visible") {
+        setNeedsUserInteraction(true);
+        return;
+      }
+      console.warn("Failed to resume playback:", err);
+    });
+  });
+
+  /** Pause on behalf of the user: on-screen button, keyboard, or media center. */
+  const pausePlayback = useEffectEvent(() => {
+    userPausedRef.current = true;
+
+    // A channel switch in progress would start playing once loaded. Finish it
+    // now, so that the new channel is the one that is paused and later resumed.
+    const pending = pendingTransitionRef.current;
+    if (pending) {
+      pending.player.pause();
+      completePendingSwitchIfNeeded(pending.slotId);
+      setIsPlaying(false);
+      return;
+    }
+    getActivePlayer()?.pause();
+  });
+
   const togglePlayPause = useEffectEvent(() => {
     const player = getActivePlayer();
-    if (player) {
-      if (player.getState().paused) {
-        userPausedRef.current = false;
-        player.play().catch(ignoreInterruptedPlayError);
-      } else {
-        userPausedRef.current = true;
-        player.pause();
-      }
+    if (!player) return;
+    if (player.getState().paused || getActiveVideo()?.error) {
+      resumePlayback();
+    } else {
+      pausePlayback();
     }
   });
 
@@ -701,6 +758,8 @@ function VideoPlayerComponent({
   const runPlayerErrorRecovery = useEffectEvent((playerError: PlayerError, slotId: SlotId) => {
     console.error("Player error:", playerError);
     setWarning(null);
+    // Reloading must not start playback that the user has paused.
+    if (userPausedRef.current) shouldAutoPlayRef.current = false;
 
     const isPendingTransition = pendingTransitionRef.current?.slotId === slotId;
     if (isPendingTransition) {
@@ -1006,16 +1065,6 @@ function VideoPlayerComponent({
     }
   });
 
-  const handleMediaSessionPlay = useEffectEvent(() => {
-    userPausedRef.current = false;
-    getActivePlayer()?.play().catch(ignoreInterruptedPlayError);
-  });
-
-  const handleMediaSessionPause = useEffectEvent(() => {
-    userPausedRef.current = true;
-    getActivePlayer()?.pause();
-  });
-
   const handleMediaSessionSeekBackward = useEffectEvent((details: MediaSessionActionDetails) => {
     handleRelativeSeek(-(details.seekOffset ?? 5));
   });
@@ -1099,6 +1148,10 @@ function VideoPlayerComponent({
       channel != null &&
       prevStreamRef.current != null &&
       (channel.id !== prevStreamRef.current.channelId || activeSourceIndex !== prevStreamRef.current.sourceIndex);
+    // An earlier paused seek or reload does not apply to a newly selected channel.
+    if (channel && prevStreamRef.current && channel.id !== prevStreamRef.current.channelId) {
+      shouldAutoPlayRef.current = true;
+    }
     const activeVideo = slotVideoRef(activeId).current;
     const activeState = activePlayer.getState();
     const useSeamlessSwitch =
@@ -1304,30 +1357,15 @@ function VideoPlayerComponent({
     // for tens of seconds; tied to the sync config rather than a magic 10s.
     const staleLiveMs = (defaultConfig.liveSyncMaxLatency + 5) * 1000;
 
-    if (playMode === "live" && (mediaDead || behindLiveMs > staleLiveMs)) {
-      // Dead session or stale buffer — rebuild the stream at the live edge
-      console.log("Reloading at live edge after background suspension");
-      shouldAutoPlayRef.current = true;
-      onSeek?.(new Date(), true);
+    if (mediaDead || (playMode === "live" && behindLiveMs > staleLiveMs)) {
+      console.log("Reloading after background suspension");
+      reloadPlayback();
       return;
     }
 
-    if (mediaDead) {
-      // Catchup: rebuild the stream at the current position
-      console.log("Reloading at current position after background suspension");
-      shouldAutoPlayRef.current = true;
-      const seekTime = mseToWallClock(currentVideoTimeRef.current, streamStartTime);
-      onSeek?.(seekTime, isNearLiveWallClock(seekTime, liveSessionAnchor, streamStartTime));
-      return;
-    }
-
-    if (activePlayer.getState().paused) {
-      activePlayer.play().catch((err: Error) => {
-        if (isInterruptedPlayError(err)) return;
-        if (err.name === "NotAllowedError") {
-          setNeedsUserInteraction(true);
-        }
-      });
+    const pending = pendingTransitionRef.current;
+    if (activePlayer.getState().paused || pending?.player.getState().paused) {
+      resumePlayback();
     }
   });
 
@@ -1600,13 +1638,10 @@ function VideoPlayerComponent({
   });
 
   const handleFullscreen = useEffectEvent(async () => {
-    const isIOS = /iPhone|iPod/.test(navigator.userAgent);
     await exitPictureInPicture();
 
     const video = getActiveVideo();
-    if (isIOS && video) {
-      // iPhone doesn't support the standard Fullscreen API, but has webkitEnterFullscreen for videos
-      // iPad doesn't have such limitations and works with the standard API, so we only apply this workaround for iPhone/iPod
+    if (usesNativeVideoFullscreen() && video) {
       const iosVideo = video as HTMLVideoElement & {
         webkitSupportsFullscreen?: boolean;
         webkitEnterFullscreen?: () => void;
@@ -1693,8 +1728,8 @@ function VideoPlayerComponent({
   useEffect(() => {
     if (!("mediaSession" in navigator)) return;
     const mediaSession = navigator.mediaSession;
-    setMediaSessionAction(mediaSession, "play", handleMediaSessionPlay);
-    setMediaSessionAction(mediaSession, "pause", handleMediaSessionPause);
+    setMediaSessionAction(mediaSession, "play", resumePlayback);
+    setMediaSessionAction(mediaSession, "pause", pausePlayback);
     setMediaSessionAction(
       mediaSession,
       "previoustrack",
@@ -1776,7 +1811,11 @@ function VideoPlayerComponent({
       ref={playerSurfaceRef}
       className={clsx(
         "player-performance-video-background dark @container-size/video relative flex aspect-video w-full min-h-0 items-center justify-center bg-[radial-gradient(circle_at_50%_35%,#102044_0%,#050b18_58%,#01030a_100%)]",
-        isDocumentPiP ? "h-screen min-h-screen aspect-auto" : "md:aspect-auto md:h-full",
+        isDocumentPiP
+          ? "h-screen min-h-screen aspect-auto"
+          : isFullscreen
+            ? "aspect-auto h-full"
+            : "split:aspect-auto split:h-full",
         !showControls && "cursor-none",
       )}
       onPointerEnter={handlePointerHover}
@@ -2023,7 +2062,7 @@ function VideoPlayerComponent({
           onPointerDownCapture={showControlsImmediately}
           className={clsx(
             "player-performance-controls-position player-performance-motion absolute bottom-0 left-[calc(0px_-_env(safe-area-inset-left))] right-[calc(0px_-_env(safe-area-inset-right))] z-10 transition-opacity duration-300",
-            showSidebar && "md:right-0",
+            showSidebar && "split:right-0",
             // Invisible pulse animations still wake the compositor. Restore the
             // live indicator animation when pointer or keyboard controls appear.
             showControls
@@ -2073,13 +2112,14 @@ function VideoPlayerComponent({
   return (
     <div
       className={clsx(
-        "player-performance-video-background relative w-full bg-[radial-gradient(circle_at_50%_35%,#102044_0%,#050b18_58%,#01030a_100%)] pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)] md:h-full",
-        showSidebar && "md:pr-0",
+        "player-performance-video-background relative w-full bg-[radial-gradient(circle_at_50%_35%,#102044_0%,#050b18_58%,#01030a_100%)] pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)] split:h-full",
+        isFullscreen && "h-full",
+        showSidebar && "split:pr-0",
       )}
     >
       <div ref={playerDockRef} className="contents">
         {isDocumentPiP && (
-          <div className="@container-size/video relative flex aspect-video w-full min-h-0 items-center justify-center bg-[radial-gradient(circle_at_center,#102044_0%,#050b18_62%,#01030a_100%)] px-4 text-center font-medium text-blue-50/65 text-sm md:aspect-auto md:h-full md:text-base">
+          <div className="@container-size/video relative flex aspect-video w-full min-h-0 items-center justify-center bg-[radial-gradient(circle_at_center,#102044_0%,#050b18_62%,#01030a_100%)] px-4 text-center font-medium text-blue-50/65 text-sm md:text-base split:aspect-auto split:h-full">
             {t("playingInPictureInPicture")}
           </div>
         )}

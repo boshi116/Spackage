@@ -40,6 +40,7 @@ class TestVideo extends EventTarget {
   videoHeight = 576;
   readyState = 1;
   paused = true;
+  playbackRate = 1;
   private nextHandle = 0;
   private callbacks = new Map<number, VideoFrameRequestCallback>();
 
@@ -53,10 +54,10 @@ class TestVideo extends EventTarget {
     this.callbacks.delete(handle);
   }
 
-  deliverFrame(mediaTime = 0): void {
+  /** `now` is on the time origin of the window that holds the video. */
+  deliverFrame(mediaTime = 0, now = mediaTime * 1000): void {
     const callbacks = [...this.callbacks.values()];
     this.callbacks.clear();
-    const now = mediaTime * 1000;
     for (const callback of callbacks) {
       callback(now, {
         width: 720,
@@ -68,6 +69,27 @@ class TestVideo extends EventTarget {
         processingDuration: 0,
       });
     }
+  }
+}
+
+class TestWindow {
+  private nextHandle = 0;
+  private callbacks = new Map<number, FrameRequestCallback>();
+
+  requestAnimationFrame = (callback: FrameRequestCallback): number => {
+    const handle = ++this.nextHandle;
+    this.callbacks.set(handle, callback);
+    return handle;
+  };
+
+  cancelAnimationFrame = (handle: number): void => {
+    this.callbacks.delete(handle);
+  };
+
+  tick(now: number): void {
+    const callbacks = [...this.callbacks.values()];
+    this.callbacks.clear();
+    for (const callback of callbacks) callback(now);
   }
 }
 
@@ -87,6 +109,8 @@ function createCanvas(): HTMLCanvasElement {
     bindFramebuffer() {},
     framebufferTexture2D() {},
     viewport() {},
+    clearColor() {},
+    clear() {},
     deleteTexture() {},
     deleteFramebuffer() {},
   };
@@ -94,6 +118,7 @@ function createCanvas(): HTMLCanvasElement {
     width: 300,
     height: 150,
     parentElement: null,
+    ownerDocument: { defaultView: window },
     getContext: () => gl,
   }) as unknown as HTMLCanvasElement;
 }
@@ -105,7 +130,7 @@ describe("first decoded video frame", () => {
     vi.clearAllMocks();
     vi.stubGlobal("HTMLVideoElement", TestVideo);
     vi.stubGlobal("HTMLMediaElement", { HAVE_CURRENT_DATA: 2 });
-    vi.stubGlobal("window", { requestAnimationFrame: vi.fn(() => 1), cancelAnimationFrame: vi.fn() });
+    vi.stubGlobal("window", new TestWindow());
   });
 
   afterEach(() => {
@@ -163,5 +188,110 @@ describe("first decoded video frame", () => {
     expect(pipeline.active).toBe(false);
     expect(upload).not.toHaveBeenCalled();
     expect(present).not.toHaveBeenCalled();
+  });
+});
+
+describe("field presentation", () => {
+  const REFRESH_MS = 1000 / 60;
+  let pipeline: VideoRenderPipeline;
+  let video: TestVideo;
+  let canvas: HTMLCanvasElement;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.stubGlobal("HTMLVideoElement", TestVideo);
+    vi.stubGlobal("HTMLMediaElement", { HAVE_CURRENT_DATA: 2 });
+    vi.stubGlobal("window", new TestWindow());
+    video = new TestVideo();
+    video.paused = false;
+    canvas = createCanvas();
+    pipeline = createVideoRenderPipeline(video as unknown as HTMLVideoElement, canvas);
+    pipeline.setPictureEnhancementEnabled(false);
+    pipeline.setScanType("interlaced");
+  });
+
+  afterEach(() => {
+    pipeline?.destroy();
+    vi.unstubAllGlobals();
+  });
+
+  /**
+   * Play 25 fps video on a 60 Hz display. `arrivals` lists the refresh on which each
+   * frame arrives; `origin` is the time origin offset of the window that shows it.
+   * Returns the refreshes on which a field was drawn.
+   */
+  function play(clock: TestWindow, arrivals: number[], origin = 0, firstFrame = 0): number[] {
+    const drawn: number[] = [];
+    for (let refresh = arrivals[0]; refresh <= (arrivals.at(-1) as number); refresh++) {
+      const now = origin + refresh * REFRESH_MS;
+      const before = present.mock.calls.length;
+      const frame = arrivals.indexOf(refresh);
+      if (frame >= 0) video.deliverFrame((firstFrame + frame) * 0.04, now);
+      clock.tick(now);
+      const count = present.mock.calls.length - before;
+      expect(count).toBeLessThanOrEqual(1);
+      if (count) drawn.push(refresh);
+    }
+    return drawn;
+  }
+
+  const holds = (drawn: number[]) => drawn.slice(1).map((refresh, i) => refresh - drawn[i]);
+  /** Ideal arrivals: the first refresh at or after each frame's media time. */
+  const steadyArrivals = (count: number, from = 0) =>
+    Array.from({ length: count }, (_, i) => Math.ceil((from + i) * 2.4 - 1e-6));
+
+  it("shows every field at an even pace when frames arrive unevenly", () => {
+    // Every fifth frame comes one refresh late, which leaves one refresh before the next.
+    const arrivals = steadyArrivals(100).map((refresh, i) => (i % 5 === 3 ? refresh + 1 : refresh));
+    const steps = holds(arrivals);
+    expect(steps).toContain(1);
+    expect(steps).toContain(4);
+
+    const drawn = play(window as unknown as TestWindow, arrivals);
+
+    // 50 fields in 60 refreshes: single refreshes with every fifth field held for two.
+    const settled = holds(drawn).slice(20);
+    expect(Math.max(...settled)).toBe(2);
+    expect(settled.reduce((sum, hold) => sum + hold, 0) / settled.length).toBeCloseTo(1.2, 1);
+  });
+
+  it("starts a new timeline after a source change", () => {
+    const clock = window as unknown as TestWindow;
+    play(clock, steadyArrivals(20));
+    pipeline.reset();
+    pipeline.setScanType("interlaced");
+    // Media time moves on by 2 s while 2.5 s pass, which must not count as late frames.
+    const drawn = play(clock, steadyArrivals(20), 3300, 70);
+    expect(Math.max(...holds(drawn).slice(3))).toBe(2);
+  });
+
+  it("follows live-sync playback rate changes", () => {
+    video.playbackRate = 1.2;
+    // 60 fields per second: exactly one per refresh.
+    const drawn = play(
+      window as unknown as TestWindow,
+      Array.from({ length: 60 }, (_, i) => i * 2),
+    );
+    expect(new Set(holds(drawn).slice(5))).toEqual(new Set([1]));
+  });
+
+  it("follows the canvas into another window with its own time origin, and back", () => {
+    const mainWindow = window as unknown as TestWindow;
+    const pipWindow = new TestWindow();
+    const moveTo = (defaultView: TestWindow) => Object.assign(canvas, { ownerDocument: { defaultView } });
+
+    // The main window opened 10 s before the Picture-in-Picture window.
+    play(mainWindow, steadyArrivals(20), 10_000);
+
+    moveTo(pipWindow);
+    const inPip = play(pipWindow, steadyArrivals(20), 0, 20);
+    expect(Math.max(...holds(inPip).slice(3))).toBe(2);
+    const drawnInPip = present.mock.calls.length;
+    mainWindow.tick(20_000);
+    expect(present).toHaveBeenCalledTimes(drawnInPip);
+
+    moveTo(mainWindow);
+    const back = play(mainWindow, steadyArrivals(20), 12_000, 40);
+    expect(Math.max(...holds(back).slice(3))).toBe(2);
   });
 });
