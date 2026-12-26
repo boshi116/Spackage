@@ -19,6 +19,8 @@ export interface PlayerError {
 }
 
 export type PlayerVideoScanType = "progressive" | "interlaced";
+/** Which field of an interlaced frame is displayed first: top (`tff`) or bottom (`bff`). */
+export type PlayerVideoFieldOrder = "tff" | "bff";
 export type PlayerDynamicRange = "sdr" | "hdr10" | "hlg";
 
 export interface PlayerRenderState {
@@ -28,12 +30,17 @@ export interface PlayerRenderState {
   deinterlacing: boolean;
 }
 
+/** How the source video was scanned; a missing field order means it is unknown. */
+export interface PlayerVideoScan {
+  scanType?: PlayerVideoScanType;
+  fieldOrder?: PlayerVideoFieldOrder;
+}
+
 export interface PlayerMediaInfo {
-  video?: {
+  video?: PlayerVideoScan & {
     codec?: string;
     width?: number;
     height?: number;
-    scanType?: PlayerVideoScanType;
     frameRate?: number;
     dynamicRange?: PlayerDynamicRange;
   };
@@ -55,8 +62,6 @@ export interface PlayerEventMap {
   "audio-suspended": () => void;
   /** Fired when parsed or measured media metadata changes. */
   "media-info": (info: PlayerMediaInfo) => void;
-  /** Fired when WebGL activity or its confirmed deinterlacing state changes. */
-  "render-state-change": (state: PlayerRenderState) => void;
   "playback-state-change": (state: "canplay" | "playing" | "paused" | "waiting", eventTimeStamp: number) => void;
   "volume-change": (volume: number, muted: boolean) => void;
   /** Fired with the backend-normalized playback position. */
@@ -91,10 +96,6 @@ export interface PlaybackBackend {
   /** Anchor for session live edge (continuous live playback since tune-in). */
   setLiveSessionAnchor(anchor: LiveSessionAnchor): void;
   setLiveSync(enabled: boolean): void;
-  /** Switch automatic bwdif deinterlacing for metadata-declared interlaced video. No-op without `renderCanvas`. */
-  setAutoDeinterlace(enabled: boolean): void;
-  /** Switch WebGL picture enhancement at runtime. No-op when no `renderCanvas` was configured. */
-  setPictureEnhancement(enabled: boolean): void;
   /** Stop the current stream and reset the bound video element while keeping reusable resources alive. */
   stop(): void;
   destroy(): void;

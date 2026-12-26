@@ -23,6 +23,9 @@ export function isBuffered(video: HTMLMediaElement, seconds: number): boolean {
 const VOD_FORWARD_BUFFER_PAUSE = 30;
 const BACKPRESSURE_RESUME_BUFFER_AHEAD = 15;
 const LIVE_STATE_TOLERANCE = 3;
+/** Forward buffer (s) at which live media is delivered in larger batches, and below which it no longer is. */
+const LIVE_BATCHING_ENABLE_BUFFER = 1;
+const LIVE_BATCHING_DISABLE_BUFFER = 0.5;
 const TAG = "MSEPlaybackController";
 /** The playhead must be frozen this long (while playing) before the gap watchdog intervenes. */
 const GAP_STALL_DETECT_MS = 500;
@@ -57,6 +60,7 @@ export function createMSEPlaybackController(
 
   let hlsVodThrottleEnabled = false;
   let watermarkPaused = false;
+  let liveBatching = false;
   let bufferFullPaused = false;
 
   // Init segments are batched and flushed together when the first media arrives.
@@ -251,6 +255,16 @@ export function createMSEPlaybackController(
     }
   }
 
+  /** Batching saves work, but holds media back that a thin live buffer needs. */
+  function updateLiveBatching(): void {
+    if (sourceMode !== "continuous-live-ts") return;
+    const ahead = getForwardBufferAhead();
+    const enabled = ahead >= (liveBatching ? LIVE_BATCHING_DISABLE_BUFFER : LIVE_BATCHING_ENABLE_BUFFER);
+    if (enabled === liveBatching) return;
+    liveBatching = enabled;
+    worker?.postMessage({ type: "set-media-batching", enabled } satisfies WorkerCommand);
+  }
+
   /** Re-evaluate fetching after an in-buffer seek (worker may have paused on buffer full). */
   function resumeWorkerAfterBufferSeek(): void {
     updateFetchBackpressure();
@@ -310,6 +324,8 @@ export function createMSEPlaybackController(
     hlsVodThrottleEnabled = false;
     watermarkPaused = false;
     bufferFullPaused = false;
+    // The worker also starts every live stream without batching.
+    liveBatching = false;
   }
 
   function loadInWorker(segments: PlayerSegment[]): void {
@@ -413,6 +429,7 @@ export function createMSEPlaybackController(
   };
   const onVideoTimeUpdate = () => {
     updateFetchBackpressure();
+    updateLiveBatching();
     updateLiveState();
   };
   video.addEventListener("play", onVideoPlay);
@@ -465,7 +482,7 @@ export function createMSEPlaybackController(
       }
     }
   }
-  const bufferHoleTimer = setInterval(checkBufferHole, GAP_WATCHDOG_INTERVAL_MS);
+  let bufferHoleTimer: ReturnType<typeof setInterval> | undefined;
 
   const impl: MSEPlaybackController = {
     onError: null,
@@ -484,6 +501,7 @@ export function createMSEPlaybackController(
       }
       initMSE();
       initLiveHelpers();
+      bufferHoleTimer ??= setInterval(checkBufferHole, GAP_WATCHDOG_INTERVAL_MS);
     },
 
     setLiveSync(enabled: boolean) {
@@ -511,6 +529,8 @@ export function createMSEPlaybackController(
     },
 
     suspend() {
+      clearInterval(bufferHoleTimer);
+      bufferHoleTimer = undefined;
       mseGeneration++;
       resetFetchBackpressure();
       pendingInits = [];
@@ -536,7 +556,6 @@ export function createMSEPlaybackController(
       video.removeEventListener("play", onVideoPlay);
       video.removeEventListener("timeupdate", onVideoTimeUpdate);
       video.removeEventListener("error", onVideoError);
-      clearInterval(bufferHoleTimer);
       if (worker) {
         const cmd: WorkerCommand = { type: "destroy" };
         worker.postMessage(cmd);

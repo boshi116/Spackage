@@ -10,6 +10,12 @@ export type { PlayerConfig } from "./config";
 export { defaultConfig } from "./config";
 export type { PlayerErrorDetail } from "./errors";
 export { PlayerErrors } from "./errors";
+export {
+  createVideoRenderPipeline,
+  isVideoRenderSupported,
+  type SourceFrame,
+  type VideoRenderPipeline,
+} from "./render";
 export type {
   LiveSessionAnchor,
   PlaybackBackend,
@@ -21,6 +27,7 @@ export type {
   PlayerMediaInfo,
   PlayerRenderState,
   PlayerSegment,
+  PlayerVideoScan,
   PlayerVideoScanType,
 } from "./types";
 

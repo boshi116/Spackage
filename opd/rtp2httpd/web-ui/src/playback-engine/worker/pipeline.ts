@@ -156,6 +156,8 @@ class Pipeline {
   private _cancelLoad: (() => void) | null = null;
 
   private _paused = false;
+  /** Off while a live stream has little media buffered: it would delay or stall playback. */
+  private _mediaBatching = true;
   private _resumeGate: (() => void) | null = null;
   /** dts offset (ms) to apply when the remuxer is next created (HLS discontinuity / seek). */
   private _pendingDtsOffsetMs = 0;
@@ -225,6 +227,11 @@ class Pipeline {
     }
     this._resumeGate?.();
     this._resumeGate = null;
+  }
+
+  setMediaBatching(enabled: boolean): void {
+    this._mediaBatching = enabled;
+    this._remuxer?.setMediaBatching(enabled);
   }
 
   destroy(): void {
@@ -471,6 +478,7 @@ class Pipeline {
           width: track.width,
           height: track.height,
           scanType: track.scanType,
+          fieldOrder: track.fieldOrder,
           dynamicRange: dynamicRangeFromTransfer(track.transferCharacteristics),
         },
       });
@@ -494,6 +502,7 @@ class Pipeline {
     const isContinuousLiveTs = segments.length === 1 && !isHls && (firstSegment.duration ?? 0) === 0;
 
     this._sourceMode = isHls ? "hls" : isContinuousLiveTs ? "continuous-live-ts" : "static-ts-list";
+    this._mediaBatching = !isContinuousLiveTs;
 
     if (isHls) {
       // Fast path: known playlist URL, skip the content-type detection round-trip
@@ -509,6 +518,7 @@ class Pipeline {
 
   private _startHls(url: string, preloaded?: { text: string; url: string }): void {
     this._sourceMode = "hls";
+    this._mediaBatching = true;
     const hls = new HlsSource(url, this._config, preloaded);
     hls.onInfo = (info) => {
       this._callbacks.onHlsInfo(info);
@@ -841,6 +851,7 @@ class Pipeline {
     if (!this._remuxer) {
       // Segments may interleave audio loosely, but never beyond their own duration.
       this._remuxer = new MP4Remuxer({ maxAudioLagMs: this._hlsSource ? HLS_MAX_AUDIO_LAG_MS : undefined });
+      this._remuxer.setMediaBatching(this._mediaBatching);
       if (this._transcoder) {
         this._remuxer.setAudioTranscoder(this._transcoder);
       }
@@ -863,6 +874,10 @@ class Pipeline {
     };
     demuxer.onPcr = (pcrBase, bytePosition, discontinuity) => {
       this._recordTsPcr(pcrBase, bytePosition, discontinuity);
+    };
+    demuxer.onFieldOrder = (fieldOrder) => {
+      Log.i(this.TAG, `Interlaced field order: ${fieldOrder}`);
+      this._mergeMediaInfo({ video: { fieldOrder } });
     };
 
     const mp2WasmUrl = this._config.wasmDecoders.mp2;

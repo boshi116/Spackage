@@ -198,4 +198,209 @@ describe("H.264 field-coded video", () => {
       expect(sample.length).toBe(sample.units.reduce((n, u) => n + 4 + u.data.byteLength, 0));
     }
   });
+
+  describe("field order", () => {
+    type Picture = { field?: "top" | "bottom"; frameNum: number; pocLsb: number; deltaPocBottom?: number };
+
+    /** Demux PES packets made of the given pictures and return the reported field orders. */
+    async function fieldOrders(pesPictures: Picture[][]): Promise<string[]> {
+      const { buildPps, buildSlice, buildSps } = await import("../h264/test-helpers");
+      const sps = buildSps();
+      const pps = buildPps({ bottomFieldPicOrder: true });
+      const demux = new TSDemuxer({ match: true, ts_packet_size: 188, sync_offset: 0 });
+      demux.onError = vi.fn();
+      demux.onTrackMetadata = vi.fn();
+      demux.onDataAvailable = vi.fn();
+      const orders: string[] = [];
+      demux.onFieldOrder = (order) => orders.push(order);
+      const packets = [
+        section(0, [0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xe1, 0, 0, 0, 0, 0]),
+        section(256, [2, 0xb0, 18, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0, 0, 0, 0, 0]),
+        ...pesPictures.flatMap((pictures, i) => {
+          const slices = pictures.map((picture) =>
+            buildSlice({ sps: sps.sps, pps: pps.pps, sliceType: 7, ...picture }),
+          );
+          const headers = i === 0 ? [sps.nal, pps.nal] : [];
+          return pesPackets(annexB(...headers, ...slices), 900000 + i * 3600, 900000 + i * 3600, i === 0);
+        }),
+      ];
+      demux.parseChunks(transport(packets, 188), 0);
+      demux.flushPendingPESPackets();
+      expect(demux.onError).not.toHaveBeenCalled();
+      return orders;
+    }
+
+    const pair = (first: "top" | "bottom", frameNum: number): Picture[] => [
+      { field: first, frameNum, pocLsb: frameNum * 2 },
+      { field: first === "top" ? "bottom" : "top", frameNum, pocLsb: frameNum * 2 + 1 },
+    ];
+    const frames = (count: number, deltaPocBottom: number, from = 0): Picture[][] =>
+      Array.from({ length: count }, (_, i) => [{ frameNum: from + i, pocLsb: (from + i) * 2, deltaPocBottom }]);
+
+    it.each([
+      ["top", "tff"],
+      ["bottom", "bff"],
+    ] as const)("reports %s field first pairs once as %s", async (first, order) => {
+      expect(await fieldOrders([pair(first, 0), pair(first, 1)])).toEqual([order]);
+      // Each field in its own PES.
+      expect(await fieldOrders([...pair(first, 0), ...pair(first, 1)].map((field) => [field]))).toEqual([order]);
+    });
+
+    it("reports the order of frame-coded pictures", async () => {
+      expect(await fieldOrders(frames(3, 1))).toEqual(["tff"]);
+      expect(await fieldOrders(frames(3, -1))).toEqual(["bff"]);
+    });
+
+    it("reports nothing for frames whose fields have the same display time", async () => {
+      expect(await fieldOrders(frames(3, 0))).toEqual([]);
+      expect(await fieldOrders([...frames(1, -1), ...frames(20, 0, 1)])).toEqual(["bff"]);
+    });
+
+    it("follows a lasting change but not short or alternating ones", async () => {
+      expect(await fieldOrders([...frames(3, 1), ...frames(10, -1, 3)])).toEqual(["tff", "bff"]);
+      expect(await fieldOrders([...frames(3, 1), ...frames(3, -1, 3), ...frames(10, 1, 6)])).toEqual(["tff"]);
+      const alternating = Array.from({ length: 10 }, (_, i) => frames(2, i % 2 ? -1 : 1, i * 2)).flat();
+      expect(await fieldOrders(alternating)).toEqual(["tff"]);
+    });
+  });
+});
+
+describe("MPEG audio PES", () => {
+  const AUDIO_PID = 257;
+  let cc = 0;
+
+  function audioPackets(payload: Uint8Array, pts: number): Uint8Array[] {
+    const timestamp = (value: number) => [
+      (2 << 4) | ((Math.floor(value / 2 ** 30) & 7) << 1) | 1,
+      Math.floor(value / 2 ** 22) & 0xff,
+      ((Math.floor(value / 2 ** 15) & 0x7f) << 1) | 1,
+      Math.floor(value / 2 ** 7) & 0xff,
+      ((value & 0x7f) << 1) | 1,
+    ];
+    const pes = new Uint8Array([0, 0, 1, 0xc0, 0, 0, 0x80, 0x80, 5, ...timestamp(pts), ...payload]);
+    const length = pes.length - 6;
+    pes[4] = (length >> 8) & 0xff;
+    pes[5] = length & 0xff;
+    const packets: Uint8Array[] = [];
+    for (let offset = 0; offset < pes.length; ) {
+      const body = Math.min(pes.length - offset, 184);
+      const adaptationBytes = 184 - body;
+      const packet = new Uint8Array(188);
+      packet.set([
+        0x47,
+        (offset === 0 ? 0x40 : 0) | (AUDIO_PID >> 8),
+        AUDIO_PID & 0xff,
+        (adaptationBytes ? 0x30 : 0x10) | (cc++ & 15),
+      ]);
+      let at = 4;
+      if (adaptationBytes) {
+        packet[at++] = adaptationBytes - 1;
+        if (adaptationBytes >= 2) {
+          packet[at++] = 0;
+          packet.fill(0xff, at, 4 + adaptationBytes);
+          at = 4 + adaptationBytes;
+        }
+      }
+      packet.set(pes.subarray(offset, offset + body), at);
+      packets.push(packet);
+      offset += body;
+    }
+    return packets;
+  }
+
+  /** Demux `payloads` as consecutive audio PES packets. */
+  function demuxAudio(payloads: Uint8Array[]) {
+    const pat = section(0, [0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xe1, 0, 0, 0, 0, 0]);
+    const pmt = section(256, [2, 0xb0, 18, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x03, 0xe1, 1, 0xf0, 0, 0, 0, 0, 0]);
+    const demux = new TSDemuxer({ match: true, ts_packet_size: 188, sync_offset: 0 });
+    const onError = vi.fn();
+    const metadata: unknown[] = [];
+    const raw: { data: Uint8Array; pts: number | undefined }[] = [];
+    let passedThrough = 0;
+    demux.onError = onError;
+    demux.onTrackMetadata = (_type, meta) => metadata.push(meta);
+    demux.onRawAudioData = ({ data, pts }) => raw.push({ data: data.slice(), pts });
+    demux.onDataAvailable = (track) => {
+      const audio = track as { samples: unknown[]; length: number };
+      passedThrough += audio.length;
+      audio.samples = [];
+      audio.length = 0;
+    };
+    const packets = [pat, pmt, ...payloads.flatMap((payload, i) => audioPackets(payload, 900000 + i * 9000))];
+    demux.parseChunks(transport(packets, 188), 0);
+    demux.flushPendingPESPackets();
+    demux.flushSegmentBoundary();
+    expect(onError).not.toHaveBeenCalled();
+    return { metadata, raw, passedThrough };
+  }
+
+  /** `count` payloads of `size` bytes, cut from a run of frames starting at `offset`. */
+  function cutPayloads(header: number[], frameBytes: number, size: number, offset: number, count: number) {
+    const stream = new Uint8Array(offset + size * count);
+    for (let at = 0; at < stream.length; at += frameBytes) {
+      stream.set(header.slice(0, stream.length - at), at);
+    }
+    return Array.from({ length: count }, (_, i) => stream.slice(offset + i * size, offset + (i + 1) * size));
+  }
+
+  // 256 kbps, 48 kHz, stereo
+  const LAYER_2 = [0xff, 0xfd, 0xc4, 0x00];
+  const LAYER_2_BYTES = 768;
+  const MP2_METADATA = { codec: "mp2", audioSampleRate: 48000, channelCount: 2 };
+  // 128 kbps, 48 kHz, stereo
+  const LAYER_3 = [0xff, 0xfb, 0x94, 0x00];
+  const LAYER_3_BYTES = 384;
+
+  it.each([
+    ["several frames", 2304, 0],
+    ["several frames, starting mid-frame", 9552, 200],
+    ["a single frame", 768, 0],
+    ["less than two frames", 1152, 0],
+  ])("identifies MP2 in the first payload with %s", (_label, size, offset) => {
+    const payloads = cutPayloads(LAYER_2, LAYER_2_BYTES, size, offset, 4);
+    const { metadata, raw, passedThrough } = demuxAudio(payloads);
+    expect(metadata).toEqual([expect.objectContaining(MP2_METADATA)]);
+    expect(raw).toEqual(payloads.map((data, i) => ({ data, pts: 10000 + i * 100 })));
+    expect(passedThrough).toBe(0);
+  });
+
+  it.each([
+    [768, 200, 1],
+    // The second header is cut by the end of the payload.
+    [768, 2, 2],
+    [300, 200, 4],
+  ])("identifies MP2 across %i-byte payloads starting %i bytes into a frame", (size, offset, first) => {
+    const payloads = cutPayloads(LAYER_2, LAYER_2_BYTES, size, offset, 12);
+    const { metadata, raw } = demuxAudio(payloads);
+    expect(metadata).toEqual([expect.objectContaining(MP2_METADATA)]);
+    expect(raw.map(({ data }) => data)).toEqual(payloads.slice(first));
+  });
+
+  it("does not take the format from frame data that looks like a header", () => {
+    const payloads = cutPayloads(LAYER_2, LAYER_2_BYTES, 1536, 200, 3);
+    const short = cutPayloads(LAYER_2, LAYER_2_BYTES, 768, 200, 1)[0];
+    // 32 kHz mono Layer II
+    for (const payload of [...payloads, short]) payload.set([0xff, 0xfd, 0xc8, 0xc0]);
+    const { metadata, raw } = demuxAudio([...payloads, short]);
+    expect(metadata).toEqual([expect.objectContaining(MP2_METADATA)]);
+    expect(raw).toHaveLength(4);
+  });
+
+  it("announces a change of the MP2 format", () => {
+    // 192 kbps, 48 kHz, mono
+    const mono = cutPayloads([0xff, 0xfd, 0xa4, 0xc0], 576, 576, 0, 2);
+    const { metadata } = demuxAudio([...cutPayloads(LAYER_2, LAYER_2_BYTES, 768, 0, 2), ...mono]);
+    expect(metadata).toEqual([
+      expect.objectContaining(MP2_METADATA),
+      expect.objectContaining({ ...MP2_METADATA, channelCount: 1 }),
+    ]);
+  });
+
+  it.each([384, 1152])("passes MP3 through from the first %i-byte payload that starts with a frame", (size) => {
+    const aligned = cutPayloads(LAYER_3, LAYER_3_BYTES, size, 0, 3);
+    const { metadata, raw, passedThrough } = demuxAudio([aligned[0].slice(100), ...aligned]);
+    expect(metadata).toEqual([expect.objectContaining({ codec: "mp3", audioSampleRate: 48000, channelCount: 2 })]);
+    expect(raw).toHaveLength(0);
+    expect(passedThrough).toBe(3 * size);
+  });
 });
