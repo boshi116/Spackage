@@ -669,7 +669,10 @@ class TSDemuxer {
     let keyframe = false;
     let has_non_idr_slice = false;
     let recovery_point = false;
+    let has_sps = false;
     let first_picture: H264PictureId | null = null;
+    let first_picture_intra = false;
+    let in_first_picture = false;
     let unpaired_field: H264PictureId | null = null;
 
     for (const nal of annexBNalUnits(data)) {
@@ -678,6 +681,7 @@ class TSDemuxer {
         continue;
       }
       if (type === H264NaluType.kSliceSPS) {
+        has_sps = true;
         const h264 = parseSps(nal);
         if (h264) {
           this.h264_sps_.set(h264.id, h264);
@@ -700,7 +704,13 @@ class TSDemuxer {
         // Track field structure so field-coded frames can be emitted as one sample.
         const picture = parseSlicePictureId(nal, this.h264_params_);
         if (picture && picture.firstMb === 0) {
-          first_picture ??= picture;
+          if (!first_picture) {
+            first_picture = picture;
+            in_first_picture = true;
+            first_picture_intra = picture.intra && picture.reference;
+          } else {
+            in_first_picture = false;
+          }
           if (!picture.field) {
             unpaired_field = null;
             this.updateFieldOrder(frameFieldOrder(picture));
@@ -710,18 +720,23 @@ class TSDemuxer {
           } else {
             unpaired_field = picture;
           }
+        } else if (in_first_picture) {
+          first_picture_intra &&= Boolean(picture?.intra && picture.reference);
         }
       }
 
-      // Push samples to remuxer only if initialization metadata has been dispatched
-      if (this.video_info_) {
+      // Push samples to remuxer only if initialization metadata has been dispatched.
+      // Drop access unit delimiters before a second field in the same PES.
+      if (this.video_info_ && !(type === H264NaluType.kSliceAUD && first_picture !== null)) {
         units.push({ type, data: nal });
       }
     }
 
-    // Open-GOP streams mark random access points with the TS random_access_indicator
-    // or a recovery point SEI (recovery_frame_cnt 0) instead of IDR pictures.
-    if (has_non_idr_slice && (random_access || recovery_point)) {
+    // Open-GOP streams use non-IDR intra pictures instead of IDR pictures, and
+    // some omit both the TS random_access_indicator and recovery point SEI. Those
+    // still repeat the SPS at each GOP start; an intra picture without one may be a
+    // mid-GOP scene cut, and pictures after it can reference pictures before it.
+    if (has_non_idr_slice && (random_access || recovery_point || (has_sps && first_picture_intra))) {
       keyframe = true;
     }
 
